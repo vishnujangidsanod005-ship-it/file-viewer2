@@ -1,0 +1,213 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Android project banao
+        run: |
+          mkdir -p app/src/main/java/com/mera/fileviewer app/src/main/assets
+          cp index.html app/src/main/assets/
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.mera.fileviewer'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.mera.fileviewer'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="File Viewer"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW"/>
+                          <category android:name="android.intent.category.DEFAULT"/>
+                          <data android:scheme="content"/>
+                          <data android:mimeType="application/pdf"/>
+                          <data android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"/>
+                          <data android:mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>
+                          <data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.presentation"/>
+                          <data android:mimeType="application/vnd.ms-excel"/>
+                          <data android:mimeType="application/zip"/>
+                          <data android:mimeType="text/*"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/mera/fileviewer/MainActivity.java <<'EOF'
+          package com.mera.fileviewer;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.OpenableColumns;
+          import android.webkit.*;
+          import org.json.JSONObject;
+          import java.io.InputStream;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private ValueCallback<Uri[]> chooser;
+              private Uri incoming;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  Uri data = getIntent().getData();
+                  if (data != null && "content".equals(data.getScheme())) incoming = data;
+
+                  web = new WebView(this);
+                  setContentView(web);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setAllowFileAccess(false);
+                  s.setAllowContentAccess(false);
+
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          Uri u = r.getUrl();
+                          String name = u.getLastPathSegment();
+                          if (name == null) return null;
+                          try {
+                              if ("app.local".equals(u.getHost())) {
+                                  if (name.equals("incoming") && incoming != null)
+                                      return new WebResourceResponse("application/octet-stream", null,
+                                              getContentResolver().openInputStream(incoming));
+                                  if (name.equals("index.html"))
+                                      return new WebResourceResponse("text/html", "UTF-8", getAssets().open(name));
+                              } else if (name.endsWith(".js")) {
+                                  // Library app ke andar se do (offline)
+                                  InputStream in = getAssets().open(name);
+                                  return new WebResourceResponse("application/javascript", "UTF-8", in);
+                              }
+                          } catch (Exception e) {
+                              return null;
+                          }
+                          return null;
+                      }
+
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          try {
+                              startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl()));
+                          } catch (Exception ignored) { }
+                          return true;
+                      }
+
+                      @Override
+                      public void onPageFinished(WebView v, String url) {
+                          if (incoming == null) return;
+                          v.evaluateJavascript("fetch('/incoming').then(r=>r.blob()).then(b=>open(new File([b],"
+                                  + JSONObject.quote(fileName(incoming)) + ")))", null);
+                      }
+                  });
+
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                          if (chooser != null) chooser.onReceiveValue(null);
+                          chooser = cb;
+                          Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                          i.addCategory(Intent.CATEGORY_OPENABLE);
+                          i.setType("*/*");
+                          try {
+                              startActivityForResult(i, 1);
+                          } catch (Exception e) {
+                              chooser = null;
+                              return false;
+                          }
+                          return true;
+                      }
+                  });
+
+                  web.loadUrl("https://app.local/index.html");
+              }
+
+              private String fileName(Uri uri) {
+                  try (Cursor c = getContentResolver().query(uri,
+                          new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                      if (c != null && c.moveToFirst() && c.getString(0) != null) return c.getString(0);
+                  } catch (Exception ignored) { }
+                  String type = getContentResolver().getType(uri);
+                  String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(type);
+                  return "file." + (ext == null ? "txt" : ext);
+              }
+
+              @Override
+              protected void onActivityResult(int req, int result, Intent data) {
+                  if (req == 1 && chooser != null) {
+                      chooser.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
+                      chooser = null;
+                  }
+              }
+          }
+          EOF
+
+      - name: Libraries app mein daalo
+        run: |
+          cd app/src/main/assets
+          CDN=https://cdnjs.cloudflare.com/ajax/libs
+          for url in \
+            $CDN/pdf.js/3.11.174/pdf.min.js \
+            $CDN/pdf.js/3.11.174/pdf.worker.min.js \
+            $CDN/dompurify/3.1.6/purify.min.js \
+            $CDN/jszip/3.10.1/jszip.min.js \
+            $CDN/mammoth/1.8.0/mammoth.browser.min.js \
+            https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js
+          do
+            curl -fsSL --retry 3 -O "$url"
+          done
+
+      - name: APK build karo
+        run: gradle :app:assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FileViewer-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
