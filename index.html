@@ -23,12 +23,17 @@ pre{white-space:pre-wrap;word-break:break-word}
 img.media,video{display:block;max-width:100%;margin:auto}
 audio{width:100%}
 .tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+#q{width:100%;padding:12px;font-size:16px;border-radius:8px;border:1px solid #555;background:#20242b;color:#eee;margin-bottom:12px}
+.item{display:block;width:100%;text-align:left;background:#20242b;margin-bottom:8px;padding:12px;word-break:break-word}
+.item small{display:block;color:#aaa;margin-top:4px}
+.tabs button.on{background:#16a34a}
 [hidden]{display:none!important}
 </style>
 </head>
 <body>
 <header>
   <label class="btn">📂 File kholo<input id="file" type="file" hidden></label>
+  <button id="libBtn" hidden>📚 Library</button>
   <span id="name"></span>
   <span id="zoom" hidden><button id="out" aria-label="Zoom out">−</button> <button id="in" aria-label="Zoom in">+</button></span>
 </header>
@@ -36,6 +41,12 @@ audio{width:100%}
   <div id="drop"><h2>File yahan drag karo ya "File kholo" dabao</h2>
   <p>PDF, DOCX, Excel, CSV, PPTX (sirf text), photo, video, audio, text, ZIP (list)</p>
   <p>Koi ad nahi. Yeh page aapki file kahin upload nahi karta.</p></div>
+  <div id="library" hidden>
+    <input id="q" type="search" placeholder="File ka naam dhundo">
+    <div class="tabs" id="filters"></div>
+    <p id="libInfo"></p>
+    <div id="list"></div>
+  </div>
   <div id="view"></div>
 </main>
 <script>
@@ -96,11 +107,16 @@ function drawPages() {
   }
 }
 
-async function open(file) {
-  const my = ++job, stale = () => my !== job;
+function closeFile() {
   observer?.disconnect(); pdf?.destroy(); pdf = null; scale = 1;
   if (blobUrl) URL.revokeObjectURL(blobUrl);
   blobUrl = null; view.innerHTML = ''; view.className = '';
+}
+
+async function open(file) {
+  const my = ++job, stale = () => my !== job;
+  closeFile();
+  $('library').hidden = true; view.hidden = false;
   $('drop').hidden = true; $('zoom').hidden = true;
   $('name').textContent = file.name;
   const status = el('p', {textContent: 'Khul raha hai...'});
@@ -171,6 +187,75 @@ async function open(file) {
     if (!stale()) { view.innerHTML = ''; el('p', {textContent: 'File nahi khuli: ' + e.message}); }
   }
 }
+
+// Library: sirf Android app ke andar
+const TYPES = {'Sab': null, 'PDF': 'pdf', 'Documents': 'docx xlsx xls xlsm ods csv pptx txt',
+  'Photo': 'jpg jpeg png gif webp bmp', 'Video': 'mp4 webm mov m4v mkv', 'Audio': 'mp3 wav ogg m4a aac flac', 'ZIP': 'zip'};
+let files = [], filter = 'Sab', limit = 200, allowed = false, scanning = false, pick = 0;
+const extOf = n => n.split('.').pop().toLowerCase();
+
+async function showLibrary() {
+  job++; pick++; closeFile();
+  $('drop').hidden = true; $('zoom').hidden = true; view.hidden = true;
+  $('library').hidden = false; $('name').textContent = 'Meri Library';
+  await scan();
+}
+async function scan() {
+  if (scanning) return;
+  scanning = true;
+  $('libInfo').textContent = 'Phone ki files dhundh raha hai...'; $('list').innerHTML = '';
+  try {
+    const data = await (await fetch('/library', {cache: 'no-store'})).json();
+    allowed = data.allowed; files = data.files.sort((a, b) => b.date - a.date);
+    render();
+  } catch (e) { $('libInfo').textContent = 'List nahi bani: ' + e.message; }
+  scanning = false;
+}
+function render() {
+  const list = $('list'); list.innerHTML = '';
+  if (!allowed) {
+    $('libInfo').textContent = 'Library ke liye files ki permission chahiye.';
+    el('button', {textContent: 'Permission do', onclick: () => location.href = '/allow'}, list);
+    return;
+  }
+  const q = $('q').value.toLowerCase(), types = TYPES[filter]?.split(' ');
+  const found = files.filter(f => f.name.toLowerCase().includes(q) && (!types || types.includes(extOf(f.name))));
+  $('libInfo').textContent = found.length + ' files';
+  found.slice(0, limit).forEach(f => {
+    const b = el('button', {className: 'item', textContent: f.name, onclick: () => openFromLibrary(f)}, list);
+    el('small', {textContent: (f.size / 1048576).toFixed(2) + ' MB • ' + f.folder}, b);
+  });
+  if (found.length > limit) el('button', {textContent: 'Aur dikhao', onclick: () => { limit += 200; render(); }}, list);
+}
+async function openFromLibrary(f) {
+  if (f.size > 100 * 1048576) return alert('Yeh file 100 MB se badi hai. Ise kisi doosri app mein kholo.');
+  const my = ++pick;
+  $('libInfo').textContent = 'Khul raha hai: ' + f.name;
+  try {
+    const r = await fetch('/file?id=' + f.id, {cache: 'no-store'});
+    if (!r.ok) throw new Error('file nahi mili, Library dobara kholo');
+    const blob = await r.blob();
+    if (my === pick) { await open(new File([blob], f.name)); }
+  } catch (e) { $('libInfo').textContent = 'File nahi khuli: ' + e.message; }
+}
+Object.keys(TYPES).forEach(name => el('button', {textContent: name, className: name === filter ? 'on' : '', onclick: e => {
+  filter = name; limit = 200;
+  [...$('filters').children].forEach(b => b.className = b === e.target ? 'on' : '');
+  render();
+}}, $('filters')));
+$('q').oninput = () => { limit = 200; render(); };
+$('libBtn').onclick = showLibrary;
+const inApp = location.hostname === 'app.local';
+if (inApp) $('libBtn').hidden = false;
+window.libraryResume = () => { if (!$('library').hidden && !allowed) scan(); };
+// Phone ka back button: khuli file se Library par wapas
+window.appBack = () => {
+  if (location.hostname !== 'app.local' || !$('library').hidden || !$('drop').hidden) return false;
+  showLibrary(); return true;
+};
+
+// App khulte hi files ki list dikhao
+if (inApp) showLibrary();
 
 $('file').onchange = e => { if (e.target.files[0]) open(e.target.files[0]); e.target.value = ''; };
 $('in').onclick = () => { if (pdf) { scale = Math.min(scale * 1.25, 3); drawPages(); } };
