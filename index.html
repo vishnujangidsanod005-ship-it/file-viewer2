@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mera File Viewer</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:#14161a;color:#eee}
+header{position:sticky;top:0;z-index:2;display:flex;gap:8px;align-items:center;padding:10px 16px;background:#20242b}
+#name{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+button,.btn{background:#3b82f6;color:#fff;border:0;border-radius:6px;padding:8px 12px;cursor:pointer;font-size:14px}
+main{padding:16px;min-height:calc(100vh - 60px)}
+#drop{border:2px dashed #555;border-radius:12px;padding:60px 16px;text-align:center}
+main.over{outline:3px solid #3b82f6}
+canvas{display:block;margin:0 auto 12px;background:#fff}
+.page{width:max-content;margin:auto;min-height:200px}
+.scroll{overflow:auto}
+.doc{background:#fff;color:#111;max-width:850px;margin:auto;padding:24px;border-radius:6px;overflow:auto}
+.doc img{max-width:100%}
+table{border-collapse:collapse}td,th{border:1px solid #bbb;padding:4px 8px}
+pre{white-space:pre-wrap;word-break:break-word}
+img.media,video{display:block;max-width:100%;margin:auto}
+audio{width:100%}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <label class="btn">📂 File kholo<input id="file" type="file" hidden></label>
+  <span id="name"></span>
+  <span id="zoom" hidden><button id="out" aria-label="Zoom out">−</button> <button id="in" aria-label="Zoom in">+</button></span>
+</header>
+<main id="main">
+  <div id="drop"><h2>File yahan drag karo ya "File kholo" dabao</h2>
+  <p>PDF, DOCX, Excel, CSV, PPTX (sirf text), photo, video, audio, text, ZIP (list)</p>
+  <p>Koi ad nahi. Yeh page aapki file kahin upload nahi karta.</p></div>
+  <div id="view"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const view = $('view');
+const loaded = {};
+let job = 0, pdf = null, scale = 1, observer = null, blobUrl = null;
+
+// Libraries sirf zarurat padne par load hoti hain
+function lib(src) {
+  return loaded[src] ||= new Promise((ok, fail) => {
+    const s = document.createElement('script');
+    s.src = src; s.onload = ok;
+    s.onerror = () => { delete loaded[src]; s.remove(); fail(new Error('Library load nahi hui, internet check karo')); };
+    document.head.appendChild(s);
+  });
+}
+const CDN = 'https://cdnjs.cloudflare.com/ajax/libs/';
+const PDFJS = CDN + 'pdf.js/3.11.174/';
+const purify = () => lib(CDN + 'dompurify/3.1.6/purify.min.js');
+const zipLib = () => lib(CDN + 'jszip/3.10.1/jszip.min.js');
+
+function el(tag, props = {}, parent = view) {
+  const e = Object.assign(document.createElement(tag), props);
+  parent.appendChild(e); return e;
+}
+// File ke andar ka HTML saaf karo; bahar ki images/CSS block
+function safeHtml(html, box) {
+  box.innerHTML = DOMPurify.sanitize(html, {FORBID_TAGS:['style','form'], FORBID_ATTR:['style','srcset','background','poster']});
+  box.querySelectorAll('[src]').forEach(n => { if (!n.getAttribute('src').startsWith('data:')) n.removeAttribute('src'); });
+  box.querySelectorAll('a[href]').forEach(a => { a.target = '_blank'; a.rel = 'noopener noreferrer'; });
+}
+
+function drawPages() {
+  observer?.disconnect();
+  view.innerHTML = '';
+  const doc = pdf, myScale = scale;
+  observer = new IntersectionObserver(entries => entries.forEach(async en => {
+    const box = en.target;
+    if (!en.isIntersecting || box.dataset.done) return;
+    box.dataset.done = 1;
+    try {
+      const page = await doc.getPage(+box.dataset.n);
+      const base = page.getViewport({scale:1});
+      const fit = (view.clientWidth / base.width) * myScale;
+      const vp = page.getViewport({scale: fit});
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const c = el('canvas', {width: vp.width * dpr, height: vp.height * dpr}, box);
+      c.style.width = vp.width + 'px'; c.style.height = vp.height + 'px';
+      await page.render({canvasContext: c.getContext('2d'), viewport: vp, transform: [dpr,0,0,dpr,0,0]}).promise;
+    } catch (e) { box.textContent = 'Yeh page nahi khula: ' + e.message; }
+  }), {rootMargin: '300px'});
+  view.className = 'scroll';
+  for (let n = 1; n <= doc.numPages; n++) {
+    const box = el('div', {className: 'page'});
+    box.style.minHeight = view.clientWidth * 1.3 * myScale + 'px';
+    box.dataset.n = n; observer.observe(box);
+  }
+}
+
+async function open(file) {
+  const my = ++job, stale = () => my !== job;
+  observer?.disconnect(); pdf?.destroy(); pdf = null; scale = 1;
+  if (blobUrl) URL.revokeObjectURL(blobUrl);
+  blobUrl = null; view.innerHTML = ''; view.className = '';
+  $('drop').hidden = true; $('zoom').hidden = true;
+  $('name').textContent = file.name;
+  const status = el('p', {textContent: 'Khul raha hai...'});
+  const ext = file.name.split('.').pop().toLowerCase();
+  const is = list => list.split(' ').includes(ext);
+  try {
+    if (ext === 'pdf') {
+      await lib(PDFJS + 'pdf.min.js');
+      pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.js';
+      const data = await file.arrayBuffer();
+      if (stale()) return;
+      const task = pdfjsLib.getDocument({data, isEvalSupported: false, cMapUrl: PDFJS + 'cmaps/', cMapPacked: true});
+      task.onPassword = (update, reason) => {
+        const p = prompt(reason === 2 ? 'Galat password, dobara daalo' : 'PDF ka password daalo');
+        if (p === null) { task.destroy(); status.textContent = 'Password nahi diya gaya.'; } else update(p);
+      };
+      let doc;
+      try { doc = await task.promise; } catch (e) { if (task.destroyed) return; throw e; }
+      if (stale()) return doc.destroy();
+      pdf = doc; $('zoom').hidden = false; drawPages();
+    } else if (ext === 'docx') {
+      await lib(CDN + 'mammoth/1.8.0/mammoth.browser.min.js'); await purify();
+      const r = await mammoth.convertToHtml({arrayBuffer: await file.arrayBuffer()});
+      if (stale()) return;
+      status.remove(); safeHtml(r.value, el('div', {className: 'doc'}));
+    } else if (is('xlsx xls xlsm ods csv')) {
+      await lib('https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js'); await purify();
+      const data = ext === 'csv' ? await file.text() : await file.arrayBuffer();
+      const wb = XLSX.read(data, {type: ext === 'csv' ? 'string' : 'array'});
+      if (stale()) return;
+      status.remove();
+      const tabs = el('div', {className: 'tabs'}), box = el('div', {className: 'doc'});
+      const show = n => safeHtml(XLSX.utils.sheet_to_html(wb.Sheets[n]), box);
+      wb.SheetNames.forEach(n => el('button', {textContent: n, onclick: () => show(n)}, tabs));
+      show(wb.SheetNames[0]);
+    } else if (ext === 'pptx' || ext === 'zip') {
+      await zipLib();
+      const zip = await JSZip.loadAsync(await file.arrayBuffer());
+      let text;
+      if (ext === 'zip') text = Object.keys(zip.files).join('\n');
+      else {
+        const num = s => +s.match(/(\d+)\.xml$/)[1];
+        const slides = Object.keys(zip.files).filter(n => /^ppt\/slides\/slide\d+\.xml$/.test(n)).sort((a,b) => num(a) - num(b));
+        const parts = [];
+        for (let i = 0; i < slides.length; i++) {
+          const xml = new DOMParser().parseFromString(await zip.file(slides[i]).async('string'), 'application/xml');
+          const lines = [...xml.getElementsByTagName('a:p')].map(p => [...p.getElementsByTagName('a:t')].map(t => t.textContent).join('')).filter(Boolean);
+          parts.push('--- Slide ' + (i + 1) + ' ---\n' + lines.join('\n'));
+        }
+        text = parts.join('\n\n');
+      }
+      if (stale()) return;
+      status.remove(); el('pre', {textContent: text});
+    } else if (is('jpg jpeg png gif webp bmp svg avif ico mp4 webm mov m4v mkv mp3 wav ogg m4a aac flac')) {
+      status.remove();
+      blobUrl = URL.createObjectURL(file);
+      const tag = is('mp4 webm mov m4v mkv') ? 'video' : is('mp3 wav ogg m4a aac flac') ? 'audio' : 'img';
+      const m = el(tag, {src: blobUrl, controls: true, className: 'media', alt: file.name});
+      m.onerror = () => el('p', {textContent: 'Aapka browser is format ko support nahi karta.'});
+    } else {
+      if (file.size > 5e6) throw new Error('Yeh format supported nahi hai, ya text file bahut badi hai (5 MB se zyada)');
+      const text = await file.text();
+      if (stale()) return;
+      if (text.includes('\0')) throw new Error('Yeh format abhi supported nahi hai');
+      status.remove(); el('pre', {textContent: text});
+    }
+  } catch (e) {
+    if (!stale()) { view.innerHTML = ''; el('p', {textContent: 'File nahi khuli: ' + e.message}); }
+  }
+}
+
+$('file').onchange = e => { if (e.target.files[0]) open(e.target.files[0]); e.target.value = ''; };
+$('in').onclick = () => { if (pdf) { scale = Math.min(scale * 1.25, 3); drawPages(); } };
+$('out').onclick = () => { if (pdf) { scale = Math.max(scale / 1.25, 0.5); drawPages(); } };
+const main = $('main');
+main.ondragover = e => { e.preventDefault(); main.classList.add('over'); };
+main.ondragleave = () => main.classList.remove('over');
+main.ondrop = e => { e.preventDefault(); main.classList.remove('over'); if (e.dataTransfer.files[0]) open(e.dataTransfer.files[0]); };
+</script>
+</body>
+</html>
