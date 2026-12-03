@@ -43,8 +43,8 @@ jobs:
                   applicationId 'com.mera.fileviewer'
                   minSdk 24
                   targetSdk 34
-                  versionCode 2
-                  versionName '1.1'
+                  versionCode 3
+                  versionName '1.2'
               }
           }
           EOF
@@ -119,6 +119,7 @@ jobs:
                   setContentView(web);
                   WebSettings s = web.getSettings();
                   s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
                   s.setAllowFileAccess(false);
                   s.setAllowContentAccess(false);
 
@@ -231,6 +232,12 @@ jobs:
                   web.evaluateJavascript("!!(window.appBack&&appBack())", handled -> {
                       if (!"true".equals(handled)) finish();
                   });
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  if (web != null) web.evaluateJavascript("window.savePos&&savePos()", null);
               }
 
               private String scan() throws Exception {
