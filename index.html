@@ -15,7 +15,7 @@ main{padding:16px;min-height:calc(100vh - 60px)}
 main.over{outline:3px solid #3b82f6}
 canvas{display:block;margin:0 auto 12px;background:#fff}
 .page{width:max-content;margin:auto;min-height:200px}
-.scroll{overflow:auto}
+.scroll{overflow-x:auto;touch-action:pan-x pan-y}
 .doc{background:#fff;color:#111;max-width:850px;margin:auto;padding:24px;border-radius:6px;overflow:auto}
 .doc img{max-width:100%}
 table{border-collapse:collapse}td,th{border:1px solid #bbb;padding:4px 8px}
@@ -35,7 +35,7 @@ audio{width:100%}
   <label class="btn">📂 File kholo<input id="file" type="file" hidden></label>
   <button id="libBtn" hidden>📚 Library</button>
   <span id="name"></span>
-  <span id="zoom" hidden><button id="out" aria-label="Zoom out">−</button> <button id="in" aria-label="Zoom in">+</button></span>
+  <span id="pg"></span> <span id="zoom" hidden><button id="out" aria-label="Zoom out">−</button> <button id="in" aria-label="Zoom in">+</button></span>
 </header>
 <main id="main">
   <div id="drop"><h2>File yahan drag karo ya "File kholo" dabao</h2>
@@ -80,34 +80,113 @@ function safeHtml(html, box) {
   box.querySelectorAll('a[href]').forEach(a => { a.target = '_blank'; a.rel = 'noopener noreferrer'; });
 }
 
-function drawPages() {
+let drawId = 0, posKey = null, pinch = null, saveT = 0;
+const clampScale = x => Math.min(Math.max(x, 0.5), 4);
+
+// Screen ke point (cx, cy) ke neeche kaunsa page hai, aur uske andar kitna neeche
+function pointAt(cx, cy) {
+  const vr = view.getBoundingClientRect();
+  for (let i = 0; i < view.children.length; i++) {
+    const r = view.children[i].getBoundingClientRect();
+    if (r.bottom > cy) return {page: i + 1, frac: Math.min(Math.max((cy - r.top) / r.height, 0), 1),
+      fx: (view.scrollLeft + cx - vr.left) / view.scrollWidth, cx, cy};
+  }
+  return null;
+}
+function savePos() {
+  if (!pdf || !posKey || view.hidden) return;
+  const f = pointAt(innerWidth / 2, 60);
+  if (!f) return;
+  try { localStorage.setItem(posKey, JSON.stringify({page: f.page, frac: f.frac, scale})); } catch (e) {}
+}
+window.savePos = savePos;
+function updatePg() {
+  const f = pdf && pointAt(innerWidth / 2, 60);
+  $('pg').textContent = f ? f.page + ' / ' + pdf.numPages : '';
+}
+addEventListener('scroll', () => { clearTimeout(saveT); saveT = setTimeout(() => { savePos(); updatePg(); }, 250); }, {passive: true});
+document.addEventListener('visibilitychange', () => { if (document.hidden) savePos(); });
+addEventListener('pagehide', savePos);
+
+async function drawPages(focus) {
+  const doc = pdf, myScale = scale, my = ++drawId;
+  const first = await doc.getPage(1);
+  if (doc !== pdf || my !== drawId) return;
+  const b0 = first.getViewport({scale: 1}), ratio = b0.height / b0.width;
   observer?.disconnect();
   view.innerHTML = '';
-  const doc = pdf, myScale = scale;
+  const w = view.clientWidth * myScale;
   observer = new IntersectionObserver(entries => entries.forEach(async en => {
     const box = en.target;
-    if (!en.isIntersecting || box.dataset.done) return;
+    if (!en.isIntersecting) {  // door nikal gaya page: memory khali karo
+      if (box.dataset.done) { box.task?.cancel(); box.querySelector('canvas')?.remove(); delete box.dataset.done; }
+      return;
+    }
+    if (box.dataset.done) return;
     box.dataset.done = 1;
     try {
       const page = await doc.getPage(+box.dataset.n);
-      const base = page.getViewport({scale:1});
-      const fit = (view.clientWidth / base.width) * myScale;
-      const vp = page.getViewport({scale: fit});
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (!box.dataset.done) return;
+      const base = page.getViewport({scale: 1});
+      const vp = page.getViewport({scale: w / base.width});
+      const dpr = Math.min(window.devicePixelRatio || 1, 2, 2500 / vp.width);
+      box.querySelector('canvas')?.remove();
       const c = el('canvas', {width: vp.width * dpr, height: vp.height * dpr}, box);
       c.style.width = vp.width + 'px'; c.style.height = vp.height + 'px';
-      await page.render({canvasContext: c.getContext('2d'), viewport: vp, transform: [dpr,0,0,dpr,0,0]}).promise;
-    } catch (e) { box.textContent = 'Yeh page nahi khula: ' + e.message; }
-  }), {rootMargin: '300px'});
+      box.task = page.render({canvasContext: c.getContext('2d'), viewport: vp, transform: [dpr,0,0,dpr,0,0]});
+      await box.task.promise;
+    } catch (e) { if (e && e.name !== 'RenderingCancelledException') box.textContent = 'Yeh page nahi khula: ' + e.message; }
+  }), {rootMargin: '600px'});
   view.className = 'scroll';
   for (let n = 1; n <= doc.numPages; n++) {
     const box = el('div', {className: 'page'});
-    box.style.minHeight = view.clientWidth * 1.3 * myScale + 'px';
+    box.style.width = w + 'px';
+    box.style.minHeight = (w * ratio + 12) + 'px';
     box.dataset.n = n; observer.observe(box);
   }
+  if (focus) {
+    const box = view.children[focus.page - 1];
+    if (box) {
+      scrollTo(0, scrollY + box.getBoundingClientRect().top + focus.frac * box.offsetHeight - focus.cy);
+      view.scrollLeft = (focus.fx || 0) * view.scrollWidth - (focus.cx || 0);
+    }
+  }
+  updatePg();
 }
 
+function zoomBy(r) {
+  if (!pdf) return;
+  const f = pointAt(innerWidth / 2, innerHeight / 2);
+  scale = clampScale(scale * r); drawPages(f);
+}
+
+// Do ungliyon se pinch zoom
+view.addEventListener('touchstart', e => {
+  if (pdf && e.touches.length === 2) {
+    const [a, b] = e.touches, cx = (a.clientX + b.clientX) / 2, cy = (a.clientY + b.clientY) / 2;
+    pinch = {d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), r: 1, f: pointAt(cx, cy)};
+  }
+}, {passive: true});
+view.addEventListener('touchmove', e => {
+  if (!pinch || e.touches.length !== 2 || !pinch.f) return;
+  e.preventDefault();
+  const [a, b] = e.touches;
+  pinch.r = clampScale(scale * Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) / pinch.d) / scale;
+  const vr = view.getBoundingClientRect();
+  view.style.transformOrigin = (pinch.f.cx - vr.left + view.scrollLeft) + 'px ' + (pinch.f.cy - vr.top) + 'px';
+  view.style.transform = 'scale(' + pinch.r + ')';
+}, {passive: false});
+function endPinch(e) {
+  if (!pinch || e.touches.length >= 2) return;
+  const p = pinch; pinch = null;
+  view.style.transform = '';
+  if (p.f && Math.abs(p.r - 1) > 0.02) { scale = clampScale(scale * p.r); drawPages(p.f); }
+}
+view.addEventListener('touchend', endPinch);
+view.addEventListener('touchcancel', endPinch);
+
 function closeFile() {
+  savePos(); posKey = null; $('pg').textContent = '';
   observer?.disconnect(); pdf?.destroy(); pdf = null; scale = 1;
   if (blobUrl) URL.revokeObjectURL(blobUrl);
   blobUrl = null; view.innerHTML = ''; view.className = '';
@@ -136,7 +215,12 @@ async function open(file) {
       let doc;
       try { doc = await task.promise; } catch (e) { if (task.destroyed) return; throw e; }
       if (stale()) return doc.destroy();
-      pdf = doc; $('zoom').hidden = false; drawPages();
+      pdf = doc; $('zoom').hidden = false;
+      posKey = 'pos:' + file.name + ':' + file.size;
+      let saved = null;
+      try { saved = JSON.parse(localStorage.getItem(posKey)); } catch (e) {}
+      if (saved && saved.page) scale = clampScale(saved.scale || 1);
+      drawPages(saved && saved.page ? {page: Math.min(saved.page, doc.numPages), frac: saved.frac || 0, fx: 0, cx: 0, cy: 60} : null);
     } else if (ext === 'docx') {
       await lib(CDN + 'mammoth/1.8.0/mammoth.browser.min.js'); await purify();
       const r = await mammoth.convertToHtml({arrayBuffer: await file.arrayBuffer()});
@@ -258,8 +342,8 @@ window.appBack = () => {
 if (inApp) showLibrary();
 
 $('file').onchange = e => { if (e.target.files[0]) open(e.target.files[0]); e.target.value = ''; };
-$('in').onclick = () => { if (pdf) { scale = Math.min(scale * 1.25, 3); drawPages(); } };
-$('out').onclick = () => { if (pdf) { scale = Math.max(scale / 1.25, 0.5); drawPages(); } };
+$('in').onclick = () => zoomBy(1.25);
+$('out').onclick = () => zoomBy(0.8);
 const main = $('main');
 main.ondragover = e => { e.preventDefault(); main.classList.add('over'); };
 main.ondragleave = () => main.classList.remove('over');
